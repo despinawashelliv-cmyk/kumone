@@ -137,7 +137,7 @@ struct KumoneWidgetView: View {
     private func nowPlaying(side: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: side * 0.05) {
             cover(side: side)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .frame(maxWidth: .infinity, alignment: .leading)
             Spacer(minLength: 0)
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -207,7 +207,7 @@ struct KumoneWidgetView: View {
             .foregroundColor(.black)
             .offset(x: entry.state.isPlaying ? 0 : 0.5)
             .frame(width: 36, height: 25)
-            .background(Capsule().fill(Color.white))
+            .background(Capsule().fill(Color.white.opacity(0.85)))
             .contentShape(Capsule())
     }
 
