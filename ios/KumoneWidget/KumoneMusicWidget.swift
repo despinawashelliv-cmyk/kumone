@@ -19,18 +19,12 @@ struct KumoneWidgetBundle: WidgetBundle {
 }
 
 struct KumoneMusicWidget: Widget {
-    @WidgetConfigurationBuilder
     var body: some WidgetConfiguration {
-        // contentMarginsDisabled is iOS 17+; on iOS 16 the system margins
-        // apply and the layout's own padding simply adds a little air.
-        if #available(iOS 17.0, *) {
-            configuration.contentMarginsDisabled()
-        } else {
-            configuration
-        }
-    }
-
-    private var configuration: some WidgetConfiguration {
+        // No contentMarginsDisabled(): it is iOS 17+ only, and
+        // WidgetConfiguration has no result builder to branch on
+        // availability (the two branches are different opaque types).
+        // Keeping the system content margins on iOS 17+ instead, the
+        // view trims its own padding there so the insets don't stack.
         StaticConfiguration(kind: KumoneWidgetSharedStore.widgetKind,
                             provider: KumoneWidgetProvider()) { entry in
             KumoneWidgetView(entry: entry)
@@ -109,6 +103,16 @@ struct KumoneWidgetView: View {
     /// Tapping anywhere that isn't the button/link opens the app.
     private static let appURL = URL(string: "kumone://")!
 
+    /// Own padding inside the widget. On iOS 17+ the system content
+    /// margins already inset the view (see KumoneMusicWidget.body), so
+    /// only a hair is added; on iOS 16 the layout provides the inset.
+    private func contentPadding(side: CGFloat) -> CGFloat {
+        if #available(iOS 17.0, *) {
+            return side * 0.01
+        }
+        return side * 0.085
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let side = min(geometry.size.width, geometry.size.height)
@@ -119,7 +123,7 @@ struct KumoneWidgetView: View {
                     placeholderCard(side: side)
                 }
                 openAppLink
-                    .padding(side * 0.07)
+                    .padding(contentPadding(side: side))
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
@@ -151,7 +155,7 @@ struct KumoneWidgetView: View {
                 playPauseButton
             }
         }
-        .padding(side * 0.085)
+        .padding(contentPadding(side: side))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -228,7 +232,7 @@ struct KumoneWidgetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(side * 0.085)
+        .padding(contentPadding(side: side))
     }
 
     private var openAppLink: some View {
