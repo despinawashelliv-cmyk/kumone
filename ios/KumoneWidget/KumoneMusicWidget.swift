@@ -121,10 +121,12 @@ struct KumoneWidgetView: View {
             let side = min(geometry.size.width, geometry.size.height)
             // No open-app arrow: the whole widget is the link
             // (widgetURL below), the icon only cluttered the corner.
-            if entry.state.hasTrack {
-                nowPlaying(side: side)
-            } else {
-                placeholderCard(side: side)
+            Group {
+                if entry.state.hasTrack {
+                    nowPlaying(side: side)
+                } else {
+                    placeholderCard(side: side)
+                }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
