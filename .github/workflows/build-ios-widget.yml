@@ -1,0 +1,143 @@
+# Builds the my-widget fork's iOS app (with the 2x2 home-screen widget)
+# as an unsigned-but-entitlement-carrying .ipa and publishes it to
+# GitHub Releases for sideload re-signing (AltStore / SideStore / …).
+#
+# Runner note: upstream's iOS code needs the iOS 27 SDK, which the
+# standard macos-latest image (macOS 26 / Xcode 26) does not have.
+# `xcode-27` is GitHub's standard (free for public repos) image with
+# Xcode 27, matching upstream's own ci.yml / release.yml iOS jobs.
+name: Build iOS (widget)
+
+"on":
+  push:
+    branches:
+      - my-widget
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-widget-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # full history: build number = commit count
+
+      - name: Derive version
+        run: |
+          VERSION="$(grep -E '^MARKETING_VERSION' ios/Config/Shared.xcconfig | head -1 | sed -E 's/.*=[[:space:]]*//')"
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "Building Kumone $VERSION ($BUILD_NUMBER)"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: cd ios && xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild -workspace ios/KumoneIOS.xcworkspace -scheme KumoneIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build
+
+      - name: Verify widget extension is embedded
+        run: |
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KumoneIOS.app"
+          echo "App contents:"
+          ls -la "$APP"
+          if [ ! -d "$APP/PlugIns/KumoneWidget.appex" ]; then
+            echo "::error::KumoneWidget.appex missing from PlugIns/ — widget target not embedded"
+            ls -laR "$APP/PlugIns" || true
+            exit 1
+          fi
+          ls -la "$APP/PlugIns/KumoneWidget.appex"
+
+      # CODE_SIGNING_ALLOWED=NO leaves the binaries with no entitlements
+      # blob at all, and re-signing tools (AltStore/SideStore) read the
+      # declared capabilities — including the App Group the widget needs —
+      # from the code signature. Ad-hoc signing (`-s -`) with each
+      # bundle's .entitlements embeds those declarations without any
+      # identity; the IPA is still not installable until the user
+      # re-signs it with their own certificate. Sign the appex first,
+      # then the app, and never --deep (it would overwrite the appex's
+      # entitlements with the app's).
+      - name: Ad-hoc sign with entitlements
+        run: |
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KumoneIOS.app"
+          APPEX="$APP/PlugIns/KumoneWidget.appex"
+          codesign --force --sign - \
+            --entitlements ios/Config/KumoneWidget.entitlements "$APPEX"
+          codesign --force --sign - \
+            --entitlements ios/Config/KumoneIOS.entitlements "$APP"
+          for bundle in "$APPEX" "$APP"; do
+            echo "Entitlements for $bundle:"
+            codesign -d --entitlements :- "$bundle" | tee "$RUNNER_TEMP/entitlements.txt"
+            if ! grep -q "com.apple.security.application-groups" "$RUNNER_TEMP/entitlements.txt"; then
+              echo "::error::$bundle is missing the application-groups entitlement"
+              exit 1
+            fi
+          done
+
+      - name: Package IPA
+        run: |
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/KumoneIOS.app"
+          IPA="Kumone-iOS-widget-$VERSION-$BUILD_NUMBER.ipa"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          mkdir -p dist "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$IPA" Payload)
+          ls -la dist/
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kumone-ios-widget-ipa
+          path: dist/${{ env.IPA }}
+          if-no-files-found: error
+
+      - name: Publish to GitHub Releases
+        run: |
+          # Unique tag per run; the widget- prefix keeps these clear of
+          # upstream's v* release tags and release.yml.
+          TAG="widget-v$VERSION-$BUILD_NUMBER.$GITHUB_RUN_NUMBER"
+          NOTES="$(cat <<'EOF'
+          Kumone (my-widget fork) with the 2×2 home-screen widget.
+
+          - **Unsigned IPA**: ad-hoc signed only so the App Group entitlement
+            survives for re-signing tools. Install by re-signing with
+            AltStore / SideStore / your own certificate — it will not
+            install as-is.
+          - **App Group**: declared as `group.sb.moe.kumone-ios`. Re-signers
+            rewrite it (e.g. AltStore appends your team ID); the app and
+            widget resolve the effective group at runtime, so they keep
+            sharing state after re-signing. Keep the widget extension when
+            your signer asks — removing it removes the widget. Note a free
+            Apple ID spends an extra App ID + App Group on the widget.
+          - **Widget button**: play/pause from the home screen needs
+            iOS 17+. On iOS 16 the widget shows playback state and tapping
+            it opens Kumone.
+          EOF
+          )"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/$IPA" --clobber
+          else
+            gh release create "$TAG" "dist/$IPA" \
+              --title "Kumone iOS widget $VERSION ($BUILD_NUMBER)" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA"
+          fi

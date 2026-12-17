@@ -1,0 +1,110 @@
+# Daily merge of upstream missuo/kumone `main` into this fork's
+# `my-widget` branch. Clean merges are pushed and a widget build is
+# dispatched; conflicts abort the merge and open (or reuse) an Issue
+# listing the conflicted files.
+#
+# IMPORTANT GitHub constraint: scheduled workflows only run from the
+# workflow file as it exists on the repository's DEFAULT branch. If
+# `my-widget` is not the default branch, this schedule will not fire
+# until this file also exists on the default branch (or my-widget is
+# made the default). Manual workflow_dispatch works from any branch
+# that contains the file.
+name: Sync upstream
+
+"on":
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  # Needed to dispatch build-ios-widget.yml after a clean merge:
+  # pushes made with GITHUB_TOKEN do not trigger other workflows, but
+  # workflow_dispatch via the API does.
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: my-widget
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Merge upstream main
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/missuo/kumone.git
+          git fetch upstream main
+          UPSTREAM_SHA="$(git rev-parse upstream/main)"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "my-widget already contains upstream/main ($UPSTREAM_SHA); nothing to do."
+            echo "result=up-to-date" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git merge --no-edit upstream/main; then
+            echo "result=merged" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt" || true
+            echo "Conflicted files:"
+            cat "$RUNNER_TEMP/conflicts.txt"
+            git merge --abort
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push merge and trigger widget build
+        if: steps.merge.outputs.result == 'merged'
+        run: |
+          git push origin HEAD:my-widget
+          # GITHUB_TOKEN pushes don't trigger push workflows, so dispatch
+          # the build explicitly (allowed with GITHUB_TOKEN).
+          gh workflow run build-ios-widget.yml --ref my-widget
+
+      - name: Open conflict issue
+        if: steps.merge.outputs.result == 'conflict'
+        env:
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+        run: |
+          TITLE="Upstream sync conflict: missuo/kumone main -> my-widget"
+          # Dedupe: one open issue is enough; don't spam daily.
+          EXISTING="$(gh issue list --state open \
+            --search '"Upstream sync conflict" in:title' \
+            --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            echo "Open conflict issue #$EXISTING already exists; not creating another."
+            exit 0
+          fi
+          {
+            echo "Automatic merge of upstream \`missuo/kumone\` \`main\`"
+            echo "(\`$UPSTREAM_SHA\`) into \`my-widget\` hit conflicts."
+            echo
+            echo "Conflicted files:"
+            echo
+            sed 's/^/- `/' "$RUNNER_TEMP/conflicts.txt" | sed 's/$/`/'
+            echo
+            echo "Resolve locally, e.g.:"
+            echo
+            echo '```sh'
+            echo "git fetch upstream main   # remote: https://github.com/missuo/kumone.git"
+            echo "git checkout my-widget"
+            echo "git merge upstream/main   # resolve, commit, push"
+            echo '```'
+            echo
+            echo "Pushing the resolved merge triggers build-ios-widget.yml."
+            echo "Close this issue once merged; the daily sync will reopen"
+            echo "one only if a new conflict appears."
+          } > "$RUNNER_TEMP/issue-body.md"
+          gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/issue-body.md"
