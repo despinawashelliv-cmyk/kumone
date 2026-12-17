@@ -236,8 +236,7 @@ struct KumoneWidgetView: View {
                 // verified on device: which App Group this process
                 // resolved (or that none resolved). Remove once the
                 // shared state is confirmed working.
-                Text(KumoneWidgetSharedStore.resolvedGroupID
-                     ?? "未解析到共享容器")
+                Text(KumoneWidgetSharedStore.diagnosticDescription)
                     .font(.system(size: 8))
                     .foregroundColor(Color.white.opacity(0.4))
                     .lineLimit(1)

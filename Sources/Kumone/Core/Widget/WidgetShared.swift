@@ -8,6 +8,7 @@
 // file compiles away — there is no widget there.
 #if os(iOS)
 import Foundation
+import Security
 
 /// sRGB components in 0...1, so the widget can rebuild a color without
 /// importing UIKit types into the shared model.
@@ -158,6 +159,15 @@ public enum KumoneWidgetSharedStore {
 
     public static var resolvedGroupID: String? { resolved?.groupID }
 
+    /// Human-readable channel for the placeholder diagnostic: the App
+    /// Group when one resolved, otherwise whether the keychain fallback
+    /// (below) is available.
+    public static var diagnosticDescription: String {
+        if let groupID = resolvedGroupID { return groupID }
+        return keychainAccessGroup != nil
+            ? "钥匙串共享通道" : "未解析到共享容器"
+    }
+
     public static var containerURL: URL? { resolved?.containerURL }
 
     /// Ordered, de-duplicated candidate group IDs for this process.
@@ -240,42 +250,130 @@ public enum KumoneWidgetSharedStore {
     }
 
     public static func readState() -> KumoneWidgetState? {
-        guard let directory = sharedDirectory,
-              let data = try? Data(contentsOf: directory.appendingPathComponent(stateFileName))
-        else { return nil }
+        let data = sharedDirectory.flatMap {
+            try? Data(contentsOf: $0.appendingPathComponent(stateFileName))
+        } ?? keychainRead(account: stateFileName)
+        guard let data else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(KumoneWidgetState.self, from: data)
     }
 
     public static func writeState(_ state: KumoneWidgetState) {
-        guard let directory = sharedDirectory else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(state) else { return }
-        try? data.write(to: directory.appendingPathComponent(stateFileName),
-                        options: .atomic)
+        if let directory = sharedDirectory {
+            try? data.write(to: directory.appendingPathComponent(stateFileName),
+                            options: .atomic)
+        }
+        // Always mirror into the keychain fallback: cheap, and it is the
+        // only channel when the signer provisioned no App Group.
+        keychainWrite(account: stateFileName, data: data)
     }
 
     public static func writeArtwork(_ data: Data,
                                     fileName: String = artworkFileName) {
-        guard let directory = sharedDirectory,
-              let safeName = sanitizedFileName(fileName) else { return }
-        try? data.write(to: directory.appendingPathComponent(safeName),
-                        options: .atomic)
+        guard let safeName = sanitizedFileName(fileName) else { return }
+        if let directory = sharedDirectory {
+            try? data.write(to: directory.appendingPathComponent(safeName),
+                            options: .atomic)
+        }
+        keychainWrite(account: safeName, data: data)
     }
 
     public static func readArtworkData(fileName: String?) -> Data? {
-        guard let directory = sharedDirectory,
-              let safeName = fileName.flatMap(sanitizedFileName) else { return nil }
-        return try? Data(contentsOf: directory.appendingPathComponent(safeName))
+        guard let safeName = fileName.flatMap(sanitizedFileName) else { return nil }
+        if let directory = sharedDirectory,
+           let data = try? Data(contentsOf: directory.appendingPathComponent(safeName)) {
+            return data
+        }
+        return keychainRead(account: safeName)
     }
 
     public static func clearArtwork(fileName: String = artworkFileName) {
-        guard let directory = sharedDirectory,
-              let safeName = sanitizedFileName(fileName) else { return }
-        try? FileManager.default.removeItem(
-            at: directory.appendingPathComponent(safeName))
+        guard let safeName = sanitizedFileName(fileName) else { return }
+        if let directory = sharedDirectory {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(safeName))
+        }
+        keychainDelete(account: safeName)
+    }
+
+    // MARK: - Keychain fallback
+    //
+    // Some re-signing setups (e.g. a purchased Ad Hoc certificate used
+    // through LCSign) provision App Groups in the profile but never write
+    // them into the app/appex entitlements, and their entitlements-import
+    // only applies to the main app — so no shared container exists. The
+    // same profiles almost always carry `keychain-access-groups:
+    // <TEAMID>.*`, which signers do write into both binaries. A shared
+    // keychain access group therefore works as a fallback channel for
+    // the (small) state JSON and artwork JPEG.
+    //
+    // The team prefix is discovered by creating a probe item in the
+    // default access group and reading back its `agrp` attribute
+    // (`<TEAMID>.<bundle ID>`); both processes derive the same shared
+    // group `<TEAMID>.kumone.widget.shared` from it.
+
+    private static let keychainService = "kumone.widget.shared"
+
+    private static let keychainAccessGroup: String? = {
+        let probe: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: ".probe",
+        ]
+        var add = probe
+        add[kSecValueData as String] = Data([1])
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemDelete(probe as CFDictionary)
+        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else {
+            return nil
+        }
+        var query = probe
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let attributes = item as? [String: Any],
+              let group = attributes[kSecAttrAccessGroup as String] as? String,
+              let team = group.split(separator: ".").first, !team.isEmpty
+        else { return nil }
+        return "\(team).kumone.widget.shared"
+    }()
+
+    private static func keychainQuery(account: String) -> [String: Any]? {
+        guard let group = keychainAccessGroup else { return nil }
+        return [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: group,
+        ]
+    }
+
+    private static func keychainWrite(account: String, data: Data) {
+        guard var query = keychainQuery(account: account) else { return }
+        SecItemDelete(query as CFDictionary)
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    private static func keychainRead(account: String) -> Data? {
+        guard var query = keychainQuery(account: account) else { return nil }
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
+        else { return nil }
+        return item as? Data
+    }
+
+    private static func keychainDelete(account: String) {
+        guard let query = keychainQuery(account: account) else { return }
+        SecItemDelete(query as CFDictionary)
     }
 
     /// Only a bare file name may address the shared directory — never a
