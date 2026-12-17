@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Must match the app target's group (Config/KumoneIOS.entitlements)
+	     so the widget extension and the host app share one container.
+	     Re-signing tools (AltStore/SideStore/…) rewrite this to their own
+	     team-scoped value; KumoneWidgetSharedStore resolves the effective
+	     ID at runtime instead of trusting this literal. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.sb.moe.kumone-ios</string>
+	</array>
+</dict>
+</plist>

@@ -31,6 +31,16 @@
     
 	-->
 
+	<!-- Home-screen widget: shared container with the KumoneWidget
+	     extension (Config/KumoneWidget.entitlements declares the same
+	     group). Re-signing tools may rewrite this ID; the app resolves
+	     the effective group at runtime (KumoneWidgetSharedStore) rather
+	     than hard-coding it. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.sb.moe.kumone-ios</string>
+	</array>
+
 	<!--
 		CarPlay 音频能力需要 Apple 单独授权（提交 CarPlay 申请），未授权时真机编译会报：
 		"Entitlement com.apple.developer.carplay-audio not found and could not be included in profile"。

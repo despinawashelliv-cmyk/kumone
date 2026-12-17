@@ -30,6 +30,14 @@ targets:
       # module. The macOS executable compiles the same file.
       - path: ../Sources/KumoneLauncher/KumoneAppShortcuts.swift
         buildPhase: sources
+      # The widget's play/pause intent must also exist in the app target:
+      # AudioPlaybackIntent runs in the app process, matched to the
+      # extension's declaration by type name. KUMONE_HOST_APP (below)
+      # selects the real implementation in this copy. Note WidgetShared.swift
+      # is NOT added here — the app gets it via KumoneCore, and compiling it
+      # twice into the app would duplicate symbols.
+      - path: KumoneWidget/TogglePlaybackIntent.swift
+        buildPhase: sources
       - path: ../Sources/Kumone/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: ../Sources/Kumone/Resources
@@ -43,12 +51,53 @@ targets:
     dependencies:
       - package: KumoneIOSPackage
         product: KumoneIOSFeature
+      # Embeds KumoneWidget.appex into PlugIns/ (and builds it first).
+      - target: KumoneWidget
+        embed: true
     settings:
       base:
         # CODE_SIGN_ENTITLEMENTS is deliberately NOT set here. Target-level build
         # settings override xcconfig, which would pin the entitlements file and
         # silently defeat the CarPlay overlay in Config/Shared.xcconfig. The
         # setting lives there instead, behind $(KUMONE_ENTITLEMENTS_FILE).
+        ENABLE_PREVIEWS: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) KUMONE_HOST_APP"
+  # Home-screen widget (2×2 / .systemSmall only). Self-contained: it does
+  # not link KumoneCore — it compiles WidgetShared.swift directly and reads
+  # the App Group container the app writes to. Settings are explicit
+  # instead of reusing Config/*.xcconfig, because Shared.xcconfig would
+  # override the bundle ID / product name / Info.plist with the app's.
+  # MARKETING_VERSION / CURRENT_PROJECT_VERSION must stay in step with
+  # Config/Shared.xcconfig (CI overrides both for app and widget alike).
+  KumoneWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: KumoneWidget
+        excludes:
+          - Info.plist
+          - README.md
+      # Shared state model + App Group resolution (also in KumoneCore via
+      # SPM; the extension gets its own copy, no duplicate symbols since
+      # the app target does not compile this file).
+      - path: ../Sources/Kumone/Core/Widget/WidgetShared.swift
+        buildPhase: sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sb.moe.kumone-ios.widget
+        PRODUCT_NAME: KumoneWidget
+        INFOPLIST_FILE: KumoneWidget/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Config/KumoneWidget.entitlements
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "13"
+        SWIFT_VERSION: "5.0"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: KUMONE_WIDGET_EXTENSION
         ENABLE_PREVIEWS: YES
   KumoneIOSUITests:
     type: bundle.ui-testing
@@ -66,6 +115,9 @@ schemes:
     build:
       targets:
         KumoneIOS: all
+        # Explicit so CI builds (and embeds) the widget even though the
+        # app target already depends on it.
+        KumoneWidget: all
     run:
       config: Debug
     test:

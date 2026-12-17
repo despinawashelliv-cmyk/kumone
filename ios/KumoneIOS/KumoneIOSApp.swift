@@ -10,6 +10,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // account's playlists. The provider is compiled into this target from
         // Sources/KumoneLauncher/KumoneAppShortcuts.swift (see project.yml).
         AppShortcutsRegistration.install(KumoneAppShortcuts.self)
+        // Home-screen widget: mirror playback state into the App Group
+        // container (WidgetSync observes the player from here on).
+        KumoneWidgetBridge.install()
         return true
     }
 

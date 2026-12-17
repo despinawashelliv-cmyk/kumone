@@ -1,0 +1,268 @@
+// Shared state between the Kumone app and its WidgetKit extension.
+//
+// This file is deliberately self-contained (Foundation only) because it is
+// compiled twice: once into KumoneCore (via the root Swift package, where
+// `WidgetSync.swift` uses it) and once into the KumoneWidget extension
+// target (via the path reference in ios/project.yml). It must not reference
+// any other Kumone type, or the extension build breaks. On macOS the whole
+// file compiles away — there is no widget there.
+#if os(iOS)
+import Foundation
+
+/// sRGB components in 0...1, so the widget can rebuild a color without
+/// importing UIKit types into the shared model.
+public struct KumoneWidgetRGB: Codable, Equatable, Sendable {
+    public var red: Double
+    public var green: Double
+    public var blue: Double
+
+    public init(red: Double, green: Double, blue: Double) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+    }
+
+    /// Dark neutral used before any artwork palette has been extracted.
+    public static let fallbackAccent = KumoneWidgetRGB(red: 0.16, green: 0.16, blue: 0.20)
+    public static let fallbackSecondary = KumoneWidgetRGB(red: 0.09, green: 0.09, blue: 0.12)
+}
+
+/// The playback snapshot the widget renders. Written by the app as JSON in
+/// the App Group container; read by the extension's timeline provider.
+/// Artwork travels as a separate small JPEG file (named by
+/// `artworkFileName`) rather than base64 in the JSON, keeping both the
+/// state file and the extension's memory footprint tiny.
+public struct KumoneWidgetState: Codable, Equatable, Sendable {
+    public var trackID: Int?
+    public var title: String
+    public var artist: String
+    public var album: String
+    public var isPlaying: Bool
+    public var artworkFileName: String?
+    public var accent: KumoneWidgetRGB
+    public var secondary: KumoneWidgetRGB
+    public var updatedAt: Date
+
+    public init(trackID: Int?,
+                title: String,
+                artist: String,
+                album: String,
+                isPlaying: Bool,
+                artworkFileName: String?,
+                accent: KumoneWidgetRGB,
+                secondary: KumoneWidgetRGB,
+                updatedAt: Date) {
+        self.trackID = trackID
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.isPlaying = isPlaying
+        self.artworkFileName = artworkFileName
+        self.accent = accent
+        self.secondary = secondary
+        self.updatedAt = updatedAt
+    }
+
+    /// Shown when nothing has ever played (or playback was cleared).
+    public static var placeholder: KumoneWidgetState {
+        KumoneWidgetState(trackID: nil,
+                          title: "",
+                          artist: "",
+                          album: "",
+                          isPlaying: false,
+                          artworkFileName: nil,
+                          accent: .fallbackAccent,
+                          secondary: .fallbackSecondary,
+                          updatedAt: Date(timeIntervalSince1970: 0))
+    }
+
+    public var hasTrack: Bool { trackID != nil && !title.isEmpty }
+}
+
+/// Resolves the App Group container at runtime and reads/writes the shared
+/// state + artwork files inside it.
+///
+/// Why dynamic resolution: Kumone is mostly distributed as an unsigned /
+/// ad-hoc-signed IPA that users re-sign with AltStore, SideStore, TrollStore
+/// style tools or a personal certificate. Those tools rewrite bundle IDs
+/// and App Group IDs (AltStore/SideStore turn the declared group into
+/// `<declared>.<TEAMID>`), so a hard-coded group ID would point the app and
+/// the extension at different (or nonexistent) containers after re-signing.
+/// Instead we ask the running bundle what actually got signed:
+///
+/// 1. `ALTAppGroups` in Info.plist — AltStore/SideStore record the real,
+///    rewritten group IDs there on both the app and the appex.
+/// 2. `com.apple.security.application-groups` from the embedded
+///    provisioning profile's entitlements (covers other resign tools that
+///    embed a profile but don't write ALTAppGroups).
+/// 3. `KumoneAppGroupID` in Info.plist — our own declared value, for
+///    signers that preserve Info.plist but strip/rewrite entitlements.
+/// 4. `group.<host bundle ID>` derived from the runtime bundle ID (the
+///    extension strips its trailing `.widget`), for signers that rename
+///    the bundle and the group in lockstep.
+/// 5. The declared default, `group.sb.moe.kumone-ios`.
+///
+/// Each candidate is probed with
+/// `containerURL(forSecurityApplicationGroupIdentifier:)`; the first one
+/// the system actually grants wins. Both processes run the same algorithm
+/// over the same inputs, so they land on the same container. If nothing
+/// resolves, every operation degrades to a no-op / nil and the widget
+/// shows its placeholder instead of crashing.
+public enum KumoneWidgetSharedStore {
+    /// WidgetKit kind, shared so the app reloads exactly this widget.
+    public static let widgetKind = "KumoneMusicWidget"
+
+    /// Declared group in the entitlements files; only a last-resort
+    /// fallback here — see the resolution order above.
+    public static let defaultGroupID = "group.sb.moe.kumone-ios"
+
+    private static let directoryName = "KumoneWidget"
+    private static let stateFileName = "state.json"
+    public static let artworkFileName = "artwork.jpg"
+
+    // MARK: - Resolution
+
+    /// Resolved once per process. Re-signing changes these inputs only at
+    /// install time, so caching for the process lifetime is safe (and the
+    /// app and extension are separate processes that each resolve afresh).
+    private static let resolved: (groupID: String, containerURL: URL)? = {
+        let fileManager = FileManager.default
+        for candidate in candidateGroupIDs() {
+            if let url = fileManager.containerURL(
+                forSecurityApplicationGroupIdentifier: candidate) {
+                return (candidate, url)
+            }
+        }
+        return nil
+    }()
+
+    public static var resolvedGroupID: String? { resolved?.groupID }
+
+    public static var containerURL: URL? { resolved?.containerURL }
+
+    /// Ordered, de-duplicated candidate group IDs for this process.
+    static func candidateGroupIDs(bundle: Bundle = .main) -> [String] {
+        var candidates: [String] = []
+
+        func add(_ value: String?) {
+            guard let value else { return }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Ignore empty values and unexpanded build-setting placeholders
+            // such as "$(KUMONE_APP_GROUP)" that a signer left behind.
+            guard !trimmed.isEmpty, !trimmed.contains("$("),
+                  !candidates.contains(trimmed) else { return }
+            candidates.append(trimmed)
+        }
+
+        // 1. AltStore / SideStore record the rewritten groups here.
+        if let groups = bundle.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
+            groups.forEach(add)
+        } else {
+            add(bundle.object(forInfoDictionaryKey: "ALTAppGroups") as? String)
+        }
+
+        // 2. Entitlements inside the embedded provisioning profile.
+        provisioningProfileGroupIDs(bundle: bundle).forEach(add)
+
+        // 3. Our own declared value in Info.plist.
+        add(bundle.object(forInfoDictionaryKey: "KumoneAppGroupID") as? String)
+
+        // 4. Derived from the (possibly rewritten) bundle ID. The
+        // extension is "<host>.widget", so strip that suffix to agree
+        // with the host app.
+        if let bundleID = bundle.bundleIdentifier {
+            var hostID = bundleID
+            if hostID.hasSuffix(".widget") {
+                hostID = String(hostID.dropLast(".widget".count))
+            }
+            add("group." + hostID)
+        }
+
+        // 5. Declared default.
+        add(defaultGroupID)
+        return candidates
+    }
+
+    /// Extracts `com.apple.security.application-groups` from
+    /// `embedded.mobileprovision`. The profile is a CMS blob wrapping an
+    /// XML plist; the plist can be located and parsed directly.
+    private static func provisioningProfileGroupIDs(bundle: Bundle) -> [String] {
+        guard let url = bundle.url(forResource: "embedded",
+                                   withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url),
+              let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8),
+                                   in: start.lowerBound..<data.endIndex)
+        else { return [] }
+
+        let plistData = data.subdata(in: start.lowerBound..<end.upperBound)
+        guard let plist = try? PropertyListSerialization.propertyList(
+                from: plistData, options: [], format: nil),
+              let root = plist as? [String: Any],
+              let entitlements = root["Entitlements"] as? [String: Any],
+              let groups = entitlements["com.apple.security.application-groups"] as? [String]
+        else { return [] }
+        return groups
+    }
+
+    // MARK: - Files
+
+    /// `<container>/KumoneWidget/`, created on demand. Nil when no group
+    /// resolved (unsigned build run without entitlements, etc.).
+    private static var sharedDirectory: URL? {
+        guard let container = containerURL else { return nil }
+        let directory = container.appendingPathComponent(directoryName,
+                                                         isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory,
+                                                 withIntermediateDirectories: true)
+        return directory
+    }
+
+    public static func readState() -> KumoneWidgetState? {
+        guard let directory = sharedDirectory,
+              let data = try? Data(contentsOf: directory.appendingPathComponent(stateFileName))
+        else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(KumoneWidgetState.self, from: data)
+    }
+
+    public static func writeState(_ state: KumoneWidgetState) {
+        guard let directory = sharedDirectory else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(state) else { return }
+        try? data.write(to: directory.appendingPathComponent(stateFileName),
+                        options: .atomic)
+    }
+
+    public static func writeArtwork(_ data: Data,
+                                    fileName: String = artworkFileName) {
+        guard let directory = sharedDirectory,
+              let safeName = sanitizedFileName(fileName) else { return }
+        try? data.write(to: directory.appendingPathComponent(safeName),
+                        options: .atomic)
+    }
+
+    public static func readArtworkData(fileName: String?) -> Data? {
+        guard let directory = sharedDirectory,
+              let safeName = fileName.flatMap(sanitizedFileName) else { return nil }
+        return try? Data(contentsOf: directory.appendingPathComponent(safeName))
+    }
+
+    public static func clearArtwork(fileName: String = artworkFileName) {
+        guard let directory = sharedDirectory,
+              let safeName = sanitizedFileName(fileName) else { return }
+        try? FileManager.default.removeItem(
+            at: directory.appendingPathComponent(safeName))
+    }
+
+    /// Only a bare file name may address the shared directory — never a
+    /// path — so a corrupt/hostile state file cannot escape the container.
+    private static func sanitizedFileName(_ fileName: String) -> String? {
+        let name = (fileName as NSString).lastPathComponent
+        guard !name.isEmpty, name != ".", name != ".." else { return nil }
+        return name
+    }
+}
+#endif
