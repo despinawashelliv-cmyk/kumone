@@ -101,7 +101,10 @@ struct KumoneWidgetView: View {
     let entry: KumoneWidgetEntry
 
     /// Tapping anywhere that isn't the button/link opens the app.
-    private static let appURL = URL(string: "kumone://")!
+    /// `kumone://widget` is handled specially by MusicLinkOpener (just
+    /// foregrounds the app); a bare `kumone://` names no page and the
+    /// link opener would toast “无法识别这个链接”.
+    private static let appURL = URL(string: "kumone://widget")!
 
     /// Own padding inside the widget. On iOS 17+ the system content
     /// margins already inset the view (see KumoneMusicWidget.body), so
@@ -229,6 +232,16 @@ struct KumoneWidgetView: View {
                 Text("暂无播放")
                     .font(.system(size: 11))
                     .foregroundColor(Color.white.opacity(0.65))
+                // Temporary diagnostic while re-signing support is being
+                // verified on device: which App Group this process
+                // resolved (or that none resolved). Remove once the
+                // shared state is confirmed working.
+                Text(KumoneWidgetSharedStore.resolvedGroupID
+                     ?? "未解析到共享容器")
+                    .font(.system(size: 8))
+                    .foregroundColor(Color.white.opacity(0.4))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

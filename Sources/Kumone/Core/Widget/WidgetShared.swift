@@ -90,11 +90,16 @@ public struct KumoneWidgetState: Codable, Equatable, Sendable {
 /// the extension at different (or nonexistent) containers after re-signing.
 /// Instead we ask the running bundle what actually got signed:
 ///
-/// 1. `ALTAppGroups` in Info.plist — AltStore/SideStore record the real,
+/// 1. `com.apple.security.application-groups` from the embedded
+///    provisioning profile's entitlements — the group the signer
+///    actually provisioned. This must outrank the Info.plist values:
+///    signers that rewrite the group (e.g. appending a team ID) often
+///    leave the declared `ALTAppGroups`/`KumoneAppGroupID` untouched,
+///    and `containerURL` happily returns a path for a group the app
+///    is not entitled to, so trusting the plist first resolves to a
+///    container the other process never sees.
+/// 2. `ALTAppGroups` in Info.plist — AltStore/SideStore record the real,
 ///    rewritten group IDs there on both the app and the appex.
-/// 2. `com.apple.security.application-groups` from the embedded
-///    provisioning profile's entitlements (covers other resign tools that
-///    embed a profile but don't write ALTAppGroups).
 /// 3. `KumoneAppGroupID` in Info.plist — our own declared value, for
 ///    signers that preserve Info.plist but strip/rewrite entitlements.
 /// 4. `group.<host bundle ID>` derived from the runtime bundle ID (the
@@ -128,9 +133,24 @@ public enum KumoneWidgetSharedStore {
     private static let resolved: (groupID: String, containerURL: URL)? = {
         let fileManager = FileManager.default
         for candidate in candidateGroupIDs() {
-            if let url = fileManager.containerURL(
-                forSecurityApplicationGroupIdentifier: candidate) {
+            guard let url = fileManager.containerURL(
+                forSecurityApplicationGroupIdentifier: candidate)
+            else { continue }
+            // containerURL returns a path even for groups this process
+            // is not entitled to; only a container we can actually
+            // write into is shared with the other process.
+            let directory = url.appendingPathComponent(directoryName,
+                                                       isDirectory: true)
+            let probe = directory.appendingPathComponent(
+                ".probe-\(ProcessInfo.processInfo.processIdentifier)")
+            do {
+                try fileManager.createDirectory(at: directory,
+                                                withIntermediateDirectories: true)
+                try Data().write(to: probe, options: .atomic)
+                try? fileManager.removeItem(at: probe)
                 return (candidate, url)
+            } catch {
+                continue
             }
         }
         return nil
@@ -154,15 +174,16 @@ public enum KumoneWidgetSharedStore {
             candidates.append(trimmed)
         }
 
-        // 1. AltStore / SideStore record the rewritten groups here.
+        // 1. Entitlements inside the embedded provisioning profile:
+        //    what the signer actually provisioned (see header note).
+        provisioningProfileGroupIDs(bundle: bundle).forEach(add)
+
+        // 2. AltStore / SideStore record the rewritten groups here.
         if let groups = bundle.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
             groups.forEach(add)
         } else {
             add(bundle.object(forInfoDictionaryKey: "ALTAppGroups") as? String)
         }
-
-        // 2. Entitlements inside the embedded provisioning profile.
-        provisioningProfileGroupIDs(bundle: bundle).forEach(add)
 
         // 3. Our own declared value in Info.plist.
         add(bundle.object(forInfoDictionaryKey: "KumoneAppGroupID") as? String)

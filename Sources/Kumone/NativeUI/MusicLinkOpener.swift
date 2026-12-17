@@ -44,6 +44,13 @@ enum MusicLinkOpener {
 
     /// Opens a URL handed to the app (`kumone://…`, or a web link).
     static func open(url: URL) {
+        // The home-screen widget taps through with `kumone://widget`:
+        // it names no page, it just foregrounds the app (already done
+        // by the system), so there is nothing to open or report.
+        if url.scheme == MusicLink.appScheme,
+           url.host == nil || url.host == "widget" {
+            return
+        }
         if let link = MusicLink(url: url) {
             open(link)
         } else if MusicLink.isShortLink(url) {
