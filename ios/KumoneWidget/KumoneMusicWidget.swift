@@ -119,14 +119,12 @@ struct KumoneWidgetView: View {
     var body: some View {
         GeometryReader { geometry in
             let side = min(geometry.size.width, geometry.size.height)
-            ZStack(alignment: .topTrailing) {
-                if entry.state.hasTrack {
-                    nowPlaying(side: side)
-                } else {
-                    placeholderCard(side: side)
-                }
-                openAppLink
-                    .padding(contentPadding(side: side))
+            // No open-app arrow: the whole widget is the link
+            // (widgetURL below), the icon only cluttered the corner.
+            if entry.state.hasTrack {
+                nowPlaying(side: side)
+            } else {
+                placeholderCard(side: side)
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
@@ -213,7 +211,7 @@ struct KumoneWidgetView: View {
             .contentShape(Capsule())
     }
 
-    // MARK: Placeholder / open-app link
+    // MARK: Placeholder
 
     private func placeholderCard(side: CGFloat) -> some View {
         VStack(spacing: side * 0.06) {
@@ -232,30 +230,10 @@ struct KumoneWidgetView: View {
                 Text("暂无播放")
                     .font(.system(size: 11))
                     .foregroundColor(Color.white.opacity(0.65))
-                // Temporary diagnostic while re-signing support is being
-                // verified on device: which App Group this process
-                // resolved (or that none resolved). Remove once the
-                // shared state is confirmed working.
-                Text(KumoneWidgetSharedStore.diagnosticDescription)
-                    .font(.system(size: 8))
-                    .foregroundColor(Color.white.opacity(0.4))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(contentPadding(side: side))
-    }
-
-    private var openAppLink: some View {
-        Link(destination: Self.appURL) {
-            Image(systemName: "arrow.up.forward")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(Color.white.opacity(0.75))
-                .frame(width: 20, height: 20)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel("打开 Kumone")
     }
 
     // MARK: Background
