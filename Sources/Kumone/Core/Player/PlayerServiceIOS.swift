@@ -1845,7 +1845,7 @@ final class PlayerService: ObservableObject {
             do {
                 try session.validate()
                 applyPlaybackSession(session)
-                NowPlayingManager.shared.updateMetadata(for: session.currentTrack, duration: duration)
+                NowPlayingManager.shared.updateMetadata(for: session.currentTrack, duration: duration, playing: false)
                 // Nothing plays until the user resumes, so load the lyrics
                 // now or the now-playing page waits on them until then.
                 let generation = resolveGeneration
@@ -1866,7 +1866,7 @@ final class PlayerService: ObservableObject {
             currentIndex = idx
             currentTrack = activeQueue[idx]
             duration = activeQueue[idx].duration
-            NowPlayingManager.shared.updateMetadata(for: activeQueue[idx], duration: duration)
+            NowPlayingManager.shared.updateMetadata(for: activeQueue[idx], duration: duration, playing: false)
             Task {
                 await loadLyrics(for: activeQueue[idx], generation: resolveGeneration)
             }
