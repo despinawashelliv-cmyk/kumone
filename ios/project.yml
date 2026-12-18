@@ -48,13 +48,6 @@ targets:
       Debug: Config/Debug.xcconfig
       Release: Config/Release.xcconfig
       TestFlight: Config/TestFlight.xcconfig
-    # Private-use icon: the PNG travels as base64 text (the push route
-    # cannot carry binaries) and is decoded over the asset catalog icon
-    # before actool runs. Removed again after the private build.
-    preBuildScripts:
-      - name: Private icon
-        script: |
-          base64 -D -i "$SRCROOT/AppIcon.b64" -o "$SRCROOT/KumoneIOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
     dependencies:
       - package: KumoneIOSPackage
         product: KumoneIOSFeature
@@ -69,7 +62,6 @@ targets:
         # setting lives there instead, behind $(KUMONE_ENTITLEMENTS_FILE).
         ENABLE_PREVIEWS: YES
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) KUMONE_HOST_APP"
-        ENABLE_USER_SCRIPT_SANDBOXING: NO
   # Home-screen widget (2×2 / .systemSmall only). Self-contained: it does
   # not link KumoneCore — it compiles WidgetShared.swift directly and reads
   # the App Group container the app writes to. Settings are explicit
