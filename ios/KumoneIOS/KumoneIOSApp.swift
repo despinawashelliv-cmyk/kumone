@@ -13,6 +13,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         // Home-screen widget: mirror playback state into the App Group
         // container (WidgetSync observes the player from here on).
         KumoneWidgetBridge.install()
+        // Headset / lock-screen transport controls.
+        application.beginReceivingRemoteControlEvents()
         return true
     }
 

@@ -292,6 +292,9 @@ final class PlayerService: ObservableObject {
             }
         }
         // Pause when the output route disappears (headphones unplugged).
+        // When headphones connect while paused, re-assert Now Playing
+        // ownership so the earbud play button routes to Kumone — without
+        // auto-playing: the user presses play themselves.
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
@@ -299,9 +302,34 @@ final class PlayerService: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self,
                       let reasonValue = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue),
-                      reason == .oldDeviceUnavailable, self.isPlaying else { return }
-                self.pause()
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue)
+                else { return }
+                switch reason {
+                case .oldDeviceUnavailable:
+                    if self.isPlaying { self.pause() }
+                case .newDeviceAvailable:
+                    guard self.currentTrack != nil, !self.isPlaying,
+                          !AVAudioSession.sharedInstance().isOtherAudioPlaying
+                    else { return }
+                    self.activateAudioSessionForPlayback()
+                    NowPlayingManager.shared.reclaimForRemoteControl()
+                default:
+                    break
+                }
+            }
+        }
+        // Entering the background while paused must not surrender remote
+        // control: republish the paused Now Playing state and re-claim
+        // the session so a later headset press still reaches Kumone.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.currentTrack != nil, !self.isPlaying,
+                      !AVAudioSession.sharedInstance().isOtherAudioPlaying
+                else { return }
+                NowPlayingManager.shared.reclaimForRemoteControl()
             }
         }
         #endif
@@ -452,8 +480,20 @@ final class PlayerService: ObservableObject {
         persistState()
     }
 
+    /// Re-activates the audio session before playback actually starts.
+    /// After a long pause / route change the session can be inactive, in
+    /// which case engine.play() silently produces nothing — the headset
+    /// press looks like it did nothing at all.
+    func activateAudioSessionForPlayback() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+        try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
+    }
+
     func togglePlayPause() {
         guard let track = currentTrack else { return }
+        if !isPlaying { activateAudioSessionForPlayback() }
         if isPlaying {
             pause()
             return
@@ -484,6 +524,7 @@ final class PlayerService: ObservableObject {
         isPlaying = false
         AudioSpectrum.shared.reset()
         NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+        NowPlayingManager.shared.reclaimForRemoteControl()
         persistState()
     }
 

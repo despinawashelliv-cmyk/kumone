@@ -12,6 +12,13 @@ final class NowPlayingManager {
     private var artworkTask: Task<Void, Never>?
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
+    /// Command centers that already carry our targets. Registering the same
+    /// center twice would deliver every headset press twice.
+    private var registeredCenters: Set<ObjectIdentifier> = []
+    /// Last delivery per remote command, used to drop the duplicate that
+    /// arrives when both the session center and the shared center route
+    /// the same press.
+    private var lastRemoteCommandDates: [String: Date] = [:]
     #if os(iOS)
     /// Binds the app's Now Playing state to its AVPlayer. The system's Now
     /// Playing / lock-screen / Dynamic Island surface launches the app behind
@@ -40,6 +47,55 @@ final class NowPlayingManager {
         if let session { return session.remoteCommandCenter }
         #endif
         return .shared()
+    }
+
+    /// Publishes metadata on the session center AND the process-wide
+    /// default center. A re-signed install may never activate its
+    /// MPNowPlayingSession (or the session's AVPlayer may have no current
+    /// item while paused/restored), in which case metadata published only
+    /// to the session center is invisible to the system and headset play
+    /// presses go nowhere. The default center is the classic route and
+    /// always reaches lock screen / Control Center / AirPods.
+    private func publishInfo() {
+        let rate = info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? 0
+        let state: MPNowPlayingPlaybackState = info.isEmpty ? .stopped : (rate > 0 ? .playing : .paused)
+        infoCenter.nowPlayingInfo = info.isEmpty ? nil : info
+        infoCenter.playbackState = state
+        #if os(iOS)
+        if infoCenter !== MPNowPlayingInfoCenter.default() {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info.isEmpty ? nil : info
+            MPNowPlayingInfoCenter.default().playbackState = state
+        }
+        #endif
+    }
+
+    private func shouldHandleRemoteCommand(_ key: String) -> Bool {
+        let now = Date()
+        if let last = lastRemoteCommandDates[key], now.timeIntervalSince(last) < 0.6 {
+            return false
+        }
+        lastRemoteCommandDates[key] = now
+        return true
+    }
+
+    /// Re-asserts Now Playing ownership while paused (headphones just
+    /// connected, app entered background, user paused): re-claims the
+    /// session, re-enables the remote commands on both centers and
+    /// republishes the paused metadata. Never starts playback — the
+    /// user presses play themselves.
+    func reclaimForRemoteControl() {
+        guard !info.isEmpty else { return }
+        #if os(iOS)
+        claimSessionForRemoteControl()
+        #endif
+        for center in [commandCenter, MPRemoteCommandCenter.shared()] {
+            center.playCommand.isEnabled = true
+            center.pauseCommand.isEnabled = true
+            center.togglePlayPauseCommand.isEnabled = true
+            center.nextTrackCommand.isEnabled = true
+            center.previousTrackCommand.isEnabled = true
+        }
+        publishInfo()
     }
 
     private init() {}
@@ -91,9 +147,7 @@ final class NowPlayingManager {
         guard session != nil, let player else { return }
         session = nil
         registerRemoteCommands(for: player)
-        let rate = info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? 0
-        infoCenter.nowPlayingInfo = info.isEmpty ? nil : info
-        infoCenter.playbackState = info.isEmpty ? .stopped : (rate > 0 ? .playing : .paused)
+        publishInfo()
         refreshLikeState()
     }
     #endif
@@ -119,8 +173,24 @@ final class NowPlayingManager {
     /// Registers the remote commands on the current command center. Run again
     /// when that center changes, i.e. when the session is given up.
     private func registerRemoteCommands(for player: PlayerService) {
+        // Register on the session center and the shared center alike: if
+        // the session never activates (re-signed installs, idle AVPlayer),
+        // the shared center is the only route headset presses can take.
+        // Duplicate deliveries are dropped by shouldHandleRemoteCommand.
+        var seen: Set<ObjectIdentifier> = []
+        let centers = [commandCenter, MPRemoteCommandCenter.shared()]
+            .filter { seen.insert(ObjectIdentifier($0)).inserted }
+            .filter { !registeredCenters.contains(ObjectIdentifier($0)) }
+        guard !centers.isEmpty else { return }
+        centers.forEach { registeredCenters.insert(ObjectIdentifier($0)) }
         playbackStateCancellables.removeAll()
-        let center = commandCenter
+        for center in centers {
+        registerRemoteCommands(on: center, for: player)
+        }
+        observePlaybackModes(for: player)
+    }
+
+    private func registerRemoteCommands(on center: MPRemoteCommandCenter, for player: PlayerService) {
         center.playCommand.isEnabled = true
         center.pauseCommand.isEnabled = true
         center.togglePlayPauseCommand.isEnabled = true
@@ -138,15 +208,19 @@ final class NowPlayingManager {
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak player] _ in
-            guard let player, player.hasCurrentTrack else { return .noActionableNowPlayingItem }
+            guard let player, player.hasCurrentTrack,
+                  NowPlayingManager.shared.shouldHandleRemoteCommand("toggle")
+            else { return .noActionableNowPlayingItem }
             player.togglePlayPause()
             return .success
         }
         center.nextTrackCommand.addTarget { [weak player] _ in
+            guard NowPlayingManager.shared.shouldHandleRemoteCommand("next") else { return .success }
             player?.next()
             return .success
         }
         center.previousTrackCommand.addTarget { [weak player] _ in
+            guard NowPlayingManager.shared.shouldHandleRemoteCommand("previous") else { return .success }
             player?.previous()
             return .success
         }
@@ -198,6 +272,10 @@ final class NowPlayingManager {
             return .success
         }
 
+    }
+
+    private func observePlaybackModes(for player: PlayerService) {
+        let center = commandCenter
         #if os(macOS)
         // Shuffle is one of the queue orders on macOS (`shuffleEnabled` is
         // derived), so observe the order and map it back to on/off.
@@ -262,8 +340,7 @@ final class NowPlayingManager {
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
-        infoCenter.nowPlayingInfo = info
-        infoCenter.playbackState = playing ? .playing : .paused
+        publishInfo()
         refreshLikeState()
 
         artworkTask?.cancel()
@@ -275,7 +352,7 @@ final class NowPlayingManager {
                 guard let self, !Task.isCancelled else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
-                self.infoCenter.nowPlayingInfo = self.info
+                self.publishInfo()
             }
             if let image = await ImageCache.shared.image(for: url, onCachedImage: apply) {
                 apply(image)
@@ -293,16 +370,14 @@ final class NowPlayingManager {
         #endif
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
-        infoCenter.nowPlayingInfo = info
-        infoCenter.playbackState = rate > 0 ? .playing : .paused
+        publishInfo()
     }
 
     func clear() {
         artworkTask?.cancel()
         artworkTask = nil
         info = [:]
-        infoCenter.nowPlayingInfo = nil
-        infoCenter.playbackState = .stopped
+        publishInfo()
         commandCenter.likeCommand.isActive = false
     }
 }
