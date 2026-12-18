@@ -48,10 +48,6 @@ targets:
       Debug: Config/Debug.xcconfig
       Release: Config/Release.xcconfig
       TestFlight: Config/TestFlight.xcconfig
-    preBuildScripts:
-      - name: Private icon
-        script: |
-          base64 -D -i "$SRCROOT/AppIcon.b64" -o "$SRCROOT/KumoneIOS/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
     dependencies:
       - package: KumoneIOSPackage
         product: KumoneIOSFeature
